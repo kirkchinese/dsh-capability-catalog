@@ -605,17 +605,27 @@ test('services that start after the plugin still reach the catalog, and leave it
     section(section) { sections.set(section.name, section); return () => sections.delete(section.name) },
     getSectionOrder() { return 0 },
   })
-  // An agent that is already live, with the native skill tool, like a resumed session.
+  // Agents as DSH builds them: the native skill tool is registered in the agent's own scope (a preset
+  // component), so only that agent's view sees it; a lookup without a scope gets the global view.
   const nativeSkill = { name: 'skill' }
-  const agentTools = new Map([['skill', nativeSkill]])
-  const agent = {
-    id: 'agent-1',
-    ctx: {
-      tools: { get: (name) => agentTools.get(name), register(def) { const before = agentTools.get(def.name); agentTools.set(def.name, def); return () => agentTools.set(def.name, before) } },
+  const makeAgent = (id, withSkill = true) => {
+    const layer = new Map(withSkill ? [['skill', nativeSkill]] : [])
+    const agent = { id }
+    agent.ctx = {
+      tools: {
+        get: (name, scope) => (scope === agent ? layer.get(name) ?? registered.get(name) : registered.get(name)),
+        register(def) { const before = layer.get(def.name); layer.set(def.name, def); return () => (before === undefined ? layer.delete(def.name) : layer.set(def.name, before)) },
+      },
       effect(execute) { const dispose = execute(); return () => dispose?.() },
-    },
+    }
+    return { agent, skillTool: () => agent.ctx.tools.get('skill', agent) }
   }
-  root.provide('agents', { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) })
+  // One agent is already live, like a resumed session.
+  const live = makeAgent('agent-1')
+  const { agent } = live
+  const agentTools = { get: (name) => (name === 'skill' ? live.skillTool() : undefined) }
+  const agents = [agent]
+  root.provide('agents', { list: () => [...agents], get: (id) => agents.find((a) => a.id === id) })
 
   root.plugin(plugin, {
     mcp: [],
@@ -659,5 +669,15 @@ test('services that start after the plugin still reach the catalog, and leave it
   // And a replacement registry is picked up again.
   root.provide('skills', registry)
   await until(() => agentTools.get('skill') !== nativeSkill && index().includes('tdd'), 'the replacement registry')
+
+  // An agent created later is shadowed when it is announced; one whose preset has no skill tool gets none.
+  const later = makeAgent('agent-2')
+  const bare = makeAgent('agent-3', false)
+  agents.push(later.agent, bare.agent)
+  await root.parallel('agent/created', { agent: later.agent })
+  await root.parallel('agent/created', { agent: bare.agent })
+  await until(() => later.skillTool() !== nativeSkill, 'the new agent to be shadowed')
+  assert.equal(later.skillTool().name, 'skill')
+  assert.equal(bare.skillTool(), undefined, 'an agent without the native skill tool gets no skill tool')
 })
 

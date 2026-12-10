@@ -415,7 +415,9 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
         if (!takeover || agentCtx === undefined || owned.has(agent.id)) return
         // Shadow only the native tool: an agent whose preset leaves skills out (a Claude Code subagent with a
         // tools list) gets none. DSH 0.2.2 lets no plugin hide a tool registered on the agent afterwards.
-        if (agentCtx.tools.get('skill') === undefined) return
+        // Look in the agent's own view: DSH registers the native tool in each agent's scope (a preset
+        // component), and the global view (no scope) never sees it, which would skip every agent.
+        if (agentCtx.tools.get('skill', agent) === undefined) return
         try {
           const dispose = agentCtx.effect(() => {
             const unregister = agentCtx.tools.register(tools.skill)
