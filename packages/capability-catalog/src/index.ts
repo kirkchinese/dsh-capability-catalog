@@ -157,15 +157,24 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
   ctx.effect(() => () => void catalog.dispose(), 'capability-catalog.dispose')
 
   const names: MetaToolNames = { ...config.toolNames, skill: 'skill' }
-  const skillsService = ctx.get('skills') as HarnessContext['skills']
+  // Optional services are read when they are used, never once at load: DSH starts some of them
+  // after this plugin (working directory on 0.2.2), and a value read too early stays missing for
+  // the whole process. The skill registry is followed with `ctx.inject` further down.
+  let missingCwdReported = false
   const cwdOf = async (agent: HarnessAgent | undefined, signal: AbortSignal): Promise<string | undefined> => {
-    // Read when needed: the working-directory service may start after this plugin (DSH 0.2.2 does), and
-    // without a cwd every workspace-scoped skill (a project's .claude/skills) is unknown to the skill tool.
+    if (agent === undefined) return undefined
+    // Without a cwd every workspace-scoped skill (a project's .claude/skills) is unknown to the skill tool.
     const workingDirectory = ctx.get('workingDirectory') as HarnessContext['workingDirectory']
-    if (agent === undefined || workingDirectory === undefined) return undefined
+    if (workingDirectory === undefined) {
+      if (!missingCwdReported) logger.debug('capability-catalog: the working-directory service is not available; workspace skills stay hidden until it starts')
+      missingCwdReported = true
+      return undefined
+    }
+    missingCwdReported = false
     try {
       return await workingDirectory.ensure(agent, signal)
-    } catch {
+    } catch (error) {
+      if (!signal.aborted) logger.debug(`capability-catalog: no working directory for ${agent.id}; workspace skills stay hidden for this view`, error)
       return undefined
     }
   }
@@ -254,38 +263,27 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
     for (const dispose of pending) void dispose().catch(() => undefined)
   }, 'capability-catalog.discovery')
 
-  // Skills.
-  const skillTakeover = config.skills.enabled && config.skills.takeOverCatalog && skillsService !== undefined
-  let skillSource: SkillSource | undefined
-  if (config.skills.enabled && skillsService !== undefined) {
-    skillSource = new SkillSource(skillsService, {
-      indexMode: config.skills.indexMode,
-      briefChars: config.skills.briefChars,
-      families: config.skills.families,
-      allow: config.skills.allow,
-      deny: config.skills.deny,
-      // Extra directories are only indexed when this catalog also serves the `skill` tool that
-      // can load them; otherwise they would be listed and then fail to load.
-      ...skillTakeover ? { extra: { dirs: config.skills.extraDirs, projectDirs: config.skills.extraProjectDirs, rescanMs: config.skills.extraRescanMs } } : {},
-    })
-    catalog.add(skillSource)
-  }
+  // Skills: the registry this catalog indexes, while it runs (set up under `ctx.inject` below).
+  let skillState: { readonly registry: NonNullable<HarnessContext['skills']>; readonly source: SkillSource; readonly takeover: boolean } | undefined
+  const skillTakeover = () => skillState?.takeover === true
 
   let activator: Activator | undefined
-  const tools = createTools(skillsService, catalog, names, config.limits, viewOf, {
+  const tools = createTools(() => skillState?.registry, catalog, names, config.limits, viewOf, {
     onDescribed: (entry, exec) => activator?.activate(entry, exec),
-    loadSkill: (name, view) => skillSource?.load(name, view) ?? Promise.resolve(undefined),
+    loadSkill: (name, view) => skillState?.source.load(name, view) ?? Promise.resolve(undefined),
   })
   const activation: ActivationConfig = config.activation ?? { mode: 'off', maxActive: 32, maxSchemaBytes: 0 }
   // auto mode: whether each agent's current route declares `toolUpdate`, resolved per step.
-  const llm = ctx.get('llm') as { resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<{ toolUpdate?: string }> } | undefined
   const routeCapability = new Map<string, Promise<boolean>>()
   const routeAllows = new Map<string, boolean>()
   const supportsToolUpdate = (provider: string, model: string): Promise<boolean> => {
     const key = `${provider}\u0000${model}`
     let known = routeCapability.get(key)
     if (known === undefined) {
-      known = (llm?.resolveModelInfo?.(provider, model) ?? Promise.resolve<{ toolUpdate?: string }>({})).then((info) => info.toolUpdate !== undefined, () => false)
+      const llm = ctx.get('llm') as { resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<{ toolUpdate?: string }> } | undefined
+      // Not cached while the service is missing: it may start later.
+      if (llm?.resolveModelInfo === undefined) return Promise.resolve(false)
+      known = llm.resolveModelInfo(provider, model).then((info) => info.toolUpdate !== undefined, () => false)
       routeCapability.set(key, known)
     }
     return known
@@ -348,7 +346,7 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
     interpolate: false,
     text: (context) => {
       const agent = context.scope as HarnessAgent | undefined
-      return catalog.renderIndex(agent ? { scope: agent, sessionId: agent.id } : {}, names, skillTakeover, activator !== undefined && (activation.mode === 'native' || (agent !== undefined && routeAllows.get(agent.id) === true)))
+      return catalog.renderIndex(agent ? { scope: agent, sessionId: agent.id } : {}, names, skillTakeover(), activator !== undefined && (activation.mode === 'native' || (agent !== undefined && routeAllows.get(agent.id) === true)))
     },
   })
 
@@ -378,41 +376,69 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
     return next()
   })
 
-  // Skill takeover: a scoped `skill` tool shadows the native one for each agent, which also
-  // stops the native catalog message, while `/name` invocation keeps working.
-  if (skillTakeover) {
-    const owned = new Map<string, () => void>()
-    ctx.effect(() => () => {
-      for (const dispose of [...owned.values()]) dispose()
-      owned.clear()
-    }, 'capability-catalog.skill-shadows')
-    const shadow = (agent: HarnessAgent) => {
-      const agentCtx = agent.ctx
-      if (agentCtx === undefined || owned.has(agent.id)) return
-      // Shadow only the native tool: an agent whose preset leaves skills out (a Claude Code subagent with a
-      // tools list) gets none. DSH 0.2.2 lets no plugin hide a tool registered on the agent afterwards.
-      if (agentCtx.tools.get('skill') === undefined) return
-      try {
-        const dispose = agentCtx.effect(() => {
-          const unregister = agentCtx.tools.register(tools.skill)
-          return () => {
-            unregister()
-            owned.delete(agent.id)
-          }
-        }, 'capability-catalog.skill')
-        owned.set(agent.id, dispose)
-      } catch (error) {
-        logger.warn(`capability-catalog: could not shadow the skill tool for ${agent.id}`, error)
+  // Skills follow the registry's lifetime: set up when it is active (at load, or later when it
+  // starts after this plugin), torn down when it goes away, set up again when it is replaced.
+  // Reading it once at load would leave the catalog without skills for the whole process.
+  if (config.skills.enabled) {
+    ctx.inject(['skills'], (scoped) => {
+      const registry = scoped.get('skills') as HarnessContext['skills']
+      if (registry === undefined) return
+      const takeover = config.skills.takeOverCatalog
+      const source = new SkillSource(registry, {
+        indexMode: config.skills.indexMode,
+        briefChars: config.skills.briefChars,
+        families: config.skills.families,
+        allow: config.skills.allow,
+        deny: config.skills.deny,
+        // Extra directories are only indexed when this catalog also serves the `skill` tool that
+        // can load them; otherwise they would be listed and then fail to load.
+        ...takeover ? { extra: { dirs: config.skills.extraDirs, projectDirs: config.skills.extraProjectDirs, rescanMs: config.skills.extraRescanMs } } : {},
+      })
+      const removeSource = catalog.add(source)
+      skillState = { registry, source, takeover }
+      scoped.effect(() => () => {
+        if (skillState?.source === source) skillState = undefined
+        removeSource()
+      }, 'capability-catalog.skills')
+
+      // Skill takeover: a scoped `skill` tool shadows the native one for each agent, which also
+      // stops the native catalog message, while `/name` invocation keeps working.
+      const owned = new Map<string, () => void>()
+      if (takeover) {
+        scoped.effect(() => () => {
+          for (const dispose of [...owned.values()]) dispose()
+          owned.clear()
+        }, 'capability-catalog.skill-shadows')
       }
-    }
-    ctx.on('agent/created', ({ agent }: { agent: HarnessAgent }) => shadow(agent))
-    // A reload (plugin update, HMR) finds agents that are already live; shadow them too, or
-    // the native catalog would come back for every open session.
-    const liveAgents = ctx.get('agents') as { list(): HarnessAgent[] } | undefined
-    for (const agent of liveAgents?.list() ?? []) {
-      shadow(agent)
-      void viewFor(agent, AbortSignal.timeout(30_000)).then((view) => catalog.refresh(view, AbortSignal.timeout(30_000))).catch(() => undefined)
-    }
+      const shadow = (agent: HarnessAgent) => {
+        const agentCtx = agent.ctx
+        if (!takeover || agentCtx === undefined || owned.has(agent.id)) return
+        // Shadow only the native tool: an agent whose preset leaves skills out (a Claude Code subagent with a
+        // tools list) gets none. DSH 0.2.2 lets no plugin hide a tool registered on the agent afterwards.
+        if (agentCtx.tools.get('skill') === undefined) return
+        try {
+          const dispose = agentCtx.effect(() => {
+            const unregister = agentCtx.tools.register(tools.skill)
+            return () => {
+              unregister()
+              owned.delete(agent.id)
+            }
+          }, 'capability-catalog.skill')
+          owned.set(agent.id, dispose)
+        } catch (error) {
+          logger.warn(`capability-catalog: could not shadow the skill tool for ${agent.id}`, error)
+        }
+      }
+      if (takeover) scoped.on('agent/created', ({ agent }: { agent: HarnessAgent }) => shadow(agent))
+      // Agents that are already live (a reload, or a registry that started after them) get their
+      // shadow and a view that now includes skills; the unscoped view primes new prompts.
+      const live = ctx.get('agents') as { list(): HarnessAgent[] } | undefined
+      for (const agent of live?.list() ?? []) {
+        shadow(agent)
+        void viewFor(agent, AbortSignal.timeout(30_000)).then((view) => catalog.refresh(view, AbortSignal.timeout(30_000))).catch(() => undefined)
+      }
+      void catalog.refresh({}, AbortSignal.timeout(30_000)).catch((error: unknown) => logger.warn('capability-catalog: skill refresh failed', error))
+    })
   }
 
   // A reload finds live sessions that already hold native tools; keep them declared.
@@ -422,9 +448,9 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
   }
 
   // Settings page and per-session controls.
-  const agents = ctx.get('agents') as { get(id: string): HarnessAgent | undefined } | undefined
   const api: CatalogRemoteApi = {
     async overview(sessionId, signal) {
+      const agents = ctx.get('agents') as { get(id: string): HarnessAgent | undefined } | undefined
       const agent = sessionId === undefined ? undefined : agents?.get(sessionId)
       const view: ViewContext = agent ? await viewFor(agent, signal) : sessionId ? { sessionId } : {}
       if (agent) await catalog.refresh(view, signal).catch(() => undefined)
@@ -433,7 +459,7 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
       return {
         enabled: true,
         sessionId: sessionId ?? null,
-        takeOverSkills: skillTakeover,
+        takeOverSkills: skillTakeover(),
         servers: [...servers.values()].map((source) => ({
           name: source.name,
           title: source.title,
@@ -445,7 +471,7 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
           session: sessionLayer?.servers[source.name] ?? null,
           effective: toggles.enabled('server', source.name, sessionId, source.configuredEnabled),
         })),
-        skills: (skillSource?.entries(view) ?? []).map((entry) => ({
+        skills: (skillState?.source.entries(view) ?? []).map((entry) => ({
           name: entry.name,
           family: entry.family,
           summary: entry.summary,
@@ -453,7 +479,7 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
           session: sessionLayer?.skills[entry.name] ?? null,
           effective: toggles.enabled('skill', entry.name, sessionId),
         })),
-        indexChars: catalog.renderIndex(view, names, skillTakeover).length,
+        indexChars: catalog.renderIndex(view, names, skillTakeover()).length,
         activation: {
           mode: activation.mode,
           applies: agent !== undefined && activator?.applies(agent) === true,

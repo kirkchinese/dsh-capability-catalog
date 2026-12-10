@@ -135,13 +135,14 @@ class Validator {
 
 /**
  * Build the fixed tool set.
- * @param skills - the Harness skill registry, when composed.
+ * @param skills - the Harness skill registry as it is now: read on every load, because the
+ *   registry can start after this plugin and can be replaced while it runs.
  * @param catalog - the merged catalog.
  * @param names - configured tool names.
  * @param limits - result limits.
  * @param viewOf - viewing-context resolver.
  */
-export function createTools(skills: HarnessContext['skills'], catalog: Catalog, names: MetaToolNames, limits: ToolLimits, viewOf: ViewOf, hooks: ToolHooks = {}): { search: ToolDefinitionLike; describe: ToolDefinitionLike; call: ToolDefinitionLike; skill: ToolDefinitionLike; run: (id: string, argumentsValue: Record<string, unknown>, exec: ToolExecutionLike) => Promise<{ text: string }> } {
+export function createTools(skills: () => HarnessContext['skills'], catalog: Catalog, names: MetaToolNames, limits: ToolLimits, viewOf: ViewOf, hooks: ToolHooks = {}): { search: ToolDefinitionLike; describe: ToolDefinitionLike; call: ToolDefinitionLike; skill: ToolDefinitionLike; run: (id: string, argumentsValue: Record<string, unknown>, exec: ToolExecutionLike) => Promise<{ text: string }> } {
   const validator = new Validator()
 
   /** Validate and run one catalog tool; shared by capability_call and natively activated tools. */
@@ -321,14 +322,15 @@ export function createTools(skills: HarnessContext['skills'], catalog: Catalog, 
     },
     async execute(args, exec) {
       const name = (args as { name: string }).name
-      if (skills === undefined) throw new Error('Skills are not available in this composition.')
+      const registry = skills()
+      if (registry === undefined) throw new Error('Skills are not available in this composition.')
       const view = await viewOf(exec)
       const lookup = { ...view.scope ? { scope: view.scope } : {}, ...view.cwd ? { cwd: view.cwd } : {}, signal: exec.signal }
       const entry = catalog.find(`skill:${name}`, view, true)
       if (entry !== undefined && !('ambiguous' in entry) && !catalog.isEnabled(entry, view)) {
         throw new Error(`skill "${name}" is switched off for this session. The user can enable it from the capability controls next to the input box.`)
       }
-      const definition = (await skills.get(name, lookup)) ?? (await hooks.loadSkill?.(name, view))
+      const definition = (await registry.get(name, lookup)) ?? (await hooks.loadSkill?.(name, view))
       if (definition === undefined) throw new Error(`skill "${name}" is unknown or no longer available`)
       if (!definition.invocation.modelInvocable) throw new Error(`skill "${name}" is not available for model invocation`)
       return {

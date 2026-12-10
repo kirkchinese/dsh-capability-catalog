@@ -152,7 +152,7 @@ test('skill source indexes names with brief descriptions and refreshes per scope
 
 test('call validates arguments against the raw schema before dispatch', async () => {
   const catalog = reaCatalog()
-  const { call } = createTools(undefined, catalog, NAMES, LIMITS, view)
+  const { call } = createTools(() => undefined, catalog, NAMES, LIMITS, view)
   await assert.rejects(
     call.execute({ id: 'mcp:rea/analyze_javascript_application', arguments: { format: 'zip' } }, exec()),
     (error) => /input_path/u.test(error.message) && /must be equal to one of the allowed values/u.test(error.message),
@@ -163,7 +163,7 @@ test('call validates arguments against the raw schema before dispatch', async ()
 
 test('describe returns exact small schemas and compact large ones', async () => {
   const catalog = reaCatalog()
-  const { describe } = createTools(undefined, catalog, NAMES, LIMITS, view)
+  const { describe } = createTools(() => undefined, catalog, NAMES, LIMITS, view)
   const small = await describe.execute({ id: 'mcp:rea/inspect_sqlite_database' }, exec())
   const large = await describe.execute({ id: 'mcp:rea/compare_web_captures' }, exec())
   assert.match(large.text, /compact view/u)
@@ -179,7 +179,7 @@ test('unknown and ambiguous ids explain how to recover', async () => {
   const entry = (source) => ({ id: `${source}/same`, kind: 'tool', source, name: 'same', family: 'x', summary: '', description: '' })
   catalog.add({ key: 'mcp:a', entries: () => [entry('mcp:a')], index: () => undefined })
   catalog.add({ key: 'mcp:b', entries: () => [entry('mcp:b')], index: () => undefined })
-  const { describe } = createTools(undefined, catalog, NAMES, LIMITS, view)
+  const { describe } = createTools(() => undefined, catalog, NAMES, LIMITS, view)
   await assert.rejects(describe.execute({ id: 'same' }, exec()), /mcp:a\/same, mcp:b\/same/u)
   await assert.rejects(describe.execute({ id: 'nothing' }, exec()), /capability_search/u)
 })
@@ -246,7 +246,7 @@ test('switched-off capabilities leave the index, search and calls', async () => 
   assert.equal(catalog.search('sqlite database tables', { sessionId: 's1' }, {}, 3)[0]?.entry.name === 'inspect_sqlite_database', false)
   assert.equal(catalog.search('sqlite database tables', { sessionId: 's2' }, {}, 3)[0].entry.name, 'inspect_sqlite_database')
   assert.match(catalog.renderIndex({ sessionId: 's1' }, NAMES, true), /\(206\)/u)
-  const { call } = createTools(undefined, catalog, NAMES, LIMITS, async () => ({ sessionId: 's1' }))
+  const { call } = createTools(() => undefined, catalog, NAMES, LIMITS, async () => ({ sessionId: 's1' }))
   await assert.rejects(call.execute({ id: 'mcp:rea/inspect_sqlite_database', arguments: { path: '/x' } }, exec()), /switched off/u)
 })
 
@@ -429,7 +429,7 @@ test('a describe signature over budget is truncated without splitting a pair', a
   }
   const catalog = new Catalog()
   catalog.add({ key: 'mcp:astral', entries: () => [entry], index: () => undefined })
-  const { describe } = createTools(undefined, catalog, NAMES, { ...LIMITS, describeMaxChars: 400 }, view)
+  const { describe } = createTools(() => undefined, catalog, NAMES, { ...LIMITS, describeMaxChars: 400 }, view)
   const output = await describe.execute({ id: 'mcp:astral/tool' }, exec())
   assert.match(output.text, /signature truncated/u)
   assert.equal(hasLoneSurrogate(output.text), false)
@@ -450,7 +450,7 @@ test('text that arrives broken is repaired before it reaches the model', async (
   const entry = { id: 'mcp:bin/strings', kind: 'tool', source: 'mcp:bin', name: 'strings', family: 'general', summary: summarize(broken), description: broken, inputSchema: { type: 'object', properties: { q: { type: 'string', description: broken } } }, schemaBytes: 80 }
   catalog.add({ key: 'mcp:bin', entries: () => [entry], index: (_view, entries) => ({ source: 'mcp:bin', title: `mcp:bin — ${broken}`, total: entries.length, families: summarizeFamilies(entries, new Map()) }) })
   assert.equal(hasLoneSurrogate(catalog.renderIndex({}, NAMES, false)), false)
-  const { describe, search } = createTools(undefined, catalog, NAMES, LIMITS, view)
+  const { describe, search } = createTools(() => undefined, catalog, NAMES, LIMITS, view)
   assert.equal(hasLoneSurrogate((await describe.execute({ id: 'mcp:bin/strings' }, exec())).text), false)
   const found = await search.execute({ query: 'strings' }, exec())
   assert.equal(hasLoneSurrogate(search.output.render({}, found).map((block) => block.text).join('')), false)
@@ -577,10 +577,87 @@ test('extra skills join the index behind native ones and load through the skill 
 
   const catalog = new Catalog()
   catalog.add(source)
-  const tools = createTools(skills, catalog, NAMES, LIMITS, async () => ({ scope, cwd: dir }), { loadSkill: (name, view) => source.load(name, view) })
+  const tools = createTools(() => skills, catalog, NAMES, LIMITS, async () => ({ scope, cwd: dir }), { loadSkill: (name, view) => source.load(name, view) })
   const exec = (name) => ({ callId: 'c', name: 'skill', arguments: { name }, signal: AbortSignal.timeout(5000) })
   const loaded = await tools.skill.execute({ name: 'only-extra' }, exec('only-extra'))
   assert.equal(loaded.content, 'Extra body.')
   assert.equal(loaded.provider, 'filesystem')
   await assert.rejects(() => tools.skill.execute({ name: 'missing-skill' }, exec('missing-skill')), /unknown or no longer available/)
 })
+
+test('services that start after the plugin still reach the catalog, and leave it when they stop', async () => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const plugin = await import('../lib/index.js')
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const until = async (check, what) => {
+    for (let i = 0; i < 100; i++) { if (check()) return; await sleep(10) }
+    assert.fail(`timed out waiting for ${what}`)
+  }
+  const root = new Context()
+  const registered = new Map()
+  root.provide('tools', {
+    register(def) { registered.set(def.name, def); return () => registered.delete(def.name) },
+    restrict() { return () => {} },
+    get(name) { return registered.get(name) },
+  })
+  const sections = new Map()
+  root.provide('systemPrompt', {
+    section(section) { sections.set(section.name, section); return () => sections.delete(section.name) },
+    getSectionOrder() { return 0 },
+  })
+  // An agent that is already live, with the native skill tool, like a resumed session.
+  const nativeSkill = { name: 'skill' }
+  const agentTools = new Map([['skill', nativeSkill]])
+  const agent = {
+    id: 'agent-1',
+    ctx: {
+      tools: { get: (name) => agentTools.get(name), register(def) { const before = agentTools.get(def.name); agentTools.set(def.name, def); return () => agentTools.set(def.name, before) } },
+      effect(execute) { const dispose = execute(); return () => dispose?.() },
+    },
+  }
+  root.provide('agents', { list: () => [agent], get: (id) => (id === agent.id ? agent : undefined) })
+
+  root.plugin(plugin, {
+    mcp: [],
+    cacheDir: mkdtempSync(join(tmpdir(), 'catalog-late-')),
+    discover: { enabled: false },
+    skills: { extraDirs: [], extraProjectDirs: [] },
+  })
+  await until(() => registered.has('capability_search') && sections.has('capability-catalog'), 'the catalog to start')
+  const index = () => sections.get('capability-catalog').text({ scope: agent })
+  assert.ok(!index().includes('skill'), 'no skill registry yet: no skills in the index')
+  assert.equal(agentTools.get('skill'), nativeSkill, 'no registry yet: the native skill tool is untouched')
+
+  // The registry starts later, as an asynchronously initialised service would. A project skill
+  // is only visible with the session's working directory, which also starts late.
+  const projectSkill = { name: 'drone3d-new-scene', description: 'Start a new scene.', invocation: { modelInvocable: true, userInvocable: true }, source: 'project', provider: 'fs' }
+  const globalSkill = { name: 'tdd', description: 'Test-driven development.', invocation: { modelInvocable: true, userInvocable: true }, source: 'user-agents', provider: 'fs' }
+  const visible = (options) => (options?.cwd === '/work/drone' ? [globalSkill, projectSkill] : [globalSkill])
+  const registry = {
+    snapshot: async (options) => ({ skills: visible(options), complete: true }),
+    list: async (options) => visible(options),
+    get: async (name, options) => {
+      const found = visible(options).find((skill) => skill.name === name)
+      return found && { ...found, content: `${name} body`, resourceBase: { kind: 'opaque', description: 'test' } }
+    },
+  }
+  const stopSkills = root.provide('skills', registry)
+  await until(() => agentTools.get('skill') !== nativeSkill, 'the skill tool to be shadowed')
+  await until(() => index().includes('tdd'), 'skills to join the index')
+  const shadow = agentTools.get('skill')
+  const load = (name) => shadow.execute({ name }, { callId: 'c', name: 'skill', arguments: { name }, agent, signal: AbortSignal.timeout(5000) })
+  assert.equal((await load('tdd')).content, 'tdd body')
+  await assert.rejects(() => load('drone3d-new-scene'), /unknown or no longer available/, 'no working directory yet')
+
+  root.provide('workingDirectory', { ensure: async () => '/work/drone' })
+  assert.equal((await load('drone3d-new-scene')).content, 'drone3d-new-scene body', 'the late working-directory service is used')
+
+  // The registry goes away: skills leave the index and the native tool is back.
+  stopSkills()
+  await until(() => agentTools.get('skill') === nativeSkill, 'the shadow to be removed')
+  assert.ok(!index().includes('tdd'), 'skills left the index')
+  // And a replacement registry is picked up again.
+  root.provide('skills', registry)
+  await until(() => agentTools.get('skill') !== nativeSkill && index().includes('tdd'), 'the replacement registry')
+})
+

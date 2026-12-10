@@ -160,6 +160,11 @@ export interface HarnessContext {
   effect(execute: () => (() => void) | void, label?: string): () => void
   on(name: string, listener: (...args: any[]) => any): () => void
   get(name: string): unknown
+  /**
+   * Run `callback` in a child scope while every named service is active: again when a
+   * service is replaced, and with the child's effects disposed when one goes away.
+   */
+  inject(deps: readonly string[], callback: (ctx: HarnessContext) => void | Promise<void>): unknown
   provide(name: string, value?: unknown): () => void
   plugin(plugin: unknown, config?: unknown): unknown
   logger(name: string): { info(...a: unknown[]): void; warn(...a: unknown[]): void; debug(...a: unknown[]): void }
