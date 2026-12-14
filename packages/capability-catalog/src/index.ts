@@ -18,10 +18,12 @@ import { createTools, type ToolLimits } from './tools.js'
 import { Activator, nativeToolName, type ActivationConfig } from './activation.js'
 import { ToggleStore } from './toggles.js'
 import { CatalogRemote, type CatalogRemoteApi } from './remote.js'
+import { withoutNativeCatalog } from './native-catalog.js'
 import type { FamilyRule } from './families.js'
 import type { HarnessAgent, HarnessContext, ToolExecutionLike, ViewContext } from './types.js'
 
 export { Catalog } from './catalog.js'
+export { NATIVE_CATALOG_KIND, withoutNativeCatalog } from './native-catalog.js'
 export { compactSignature, resolvePointer } from './schema-view.js'
 export { SearchIndex, tokenize } from './search.js'
 export type * from './types.js'
@@ -401,8 +403,8 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
         removeSource()
       }, 'capability-catalog.skills')
 
-      // Skill takeover: a scoped `skill` tool shadows the native one for each agent, which also
-      // stops the native catalog message, while `/name` invocation keeps working.
+      // Skill takeover: a scoped `skill` tool shadows the native one for each agent, and the native
+      // catalog message is dropped for those agents, while `/name` invocation keeps working.
       const owned = new Map<string, () => void>()
       if (takeover) {
         scoped.effect(() => () => {
@@ -432,6 +434,16 @@ export async function apply(rawCtx: unknown, config: ResolvedConfig): Promise<vo
         }
       }
       if (takeover) scoped.on('agent/created', ({ agent }: { agent: HarnessAgent }) => shadow(agent))
+      // DSH 0.3 appends its `<available_skills>` message even when the `skill` tool is shadowed, which
+      // repeats every description next to the compact index. Prepended, this listener wraps the
+      // Harness's own one (registered per agent, later) and removes that message for the agents the
+      // takeover serves. Agents without a shadow keep it: they have no catalog `skill` tool.
+      if (takeover) {
+        scoped.on('agent/pre-step', async (payload: { agent: HarnessAgent }, next: () => Promise<unknown>) => {
+          const decision = await next()
+          return owned.has(payload.agent.id) ? withoutNativeCatalog(decision) : decision
+        }, { prepend: true })
+      }
       // Agents that are already live (a reload, or a registry that started after them) get their
       // shadow and a view that now includes skills; the unscoped view primes new prompts.
       const live = ctx.get('agents') as { list(): HarnessAgent[] } | undefined

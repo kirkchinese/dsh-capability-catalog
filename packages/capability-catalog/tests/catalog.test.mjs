@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { test } from 'node:test'
 import semver from 'semver'
-import { Catalog, compactSignature, resolvePointer, tokenize } from '../lib/index.js'
+import { Catalog, compactSignature, resolvePointer, tokenize, withoutNativeCatalog } from '../lib/index.js'
 import { summarize, summarizeFamilies } from '../lib/catalog.js'
 import { assignFamilies, passesFilter } from '../lib/families.js'
 import { McpSource } from '../lib/sources/mcp.js'
@@ -681,3 +681,72 @@ test('services that start after the plugin still reach the catalog, and leave it
   assert.equal(bare.skillTool(), undefined, 'an agent without the native skill tool gets no skill tool')
 })
 
+test('the native skill catalog message is dropped from a decision and nothing else is', () => {
+  const catalogMessage = { id: 'm1', role: 'user', source: { kind: 'skill-catalog', form: 'catalog' } }
+  const invocation = { id: 'm2', role: 'user', source: { kind: 'skill-invocation', name: 'tdd', form: 'instructions' } }
+  const plain = { id: 'm3', role: 'user' }
+  const untouched = { kind: 'accept', messages: [invocation, plain] }
+  assert.equal(withoutNativeCatalog(untouched), untouched, 'no catalog message: the same object, so nothing is rewritten')
+  const decision = { kind: 'accept', startsRequestSeries: true, messages: [plain, catalogMessage, invocation] }
+  const filtered = withoutNativeCatalog(decision)
+  assert.deepEqual(filtered, { kind: 'accept', startsRequestSeries: true, messages: [plain, invocation] })
+  assert.equal(decision.messages.length, 3, 'the input decision is not mutated')
+  for (const odd of [undefined, null, 'accept', { kind: 'reject' }, { messages: 'x' }]) assert.equal(withoutNativeCatalog(odd), odd)
+})
+
+test('the takeover keeps the native skill catalog out of shadowed agents\' steps on DSH 0.3', async () => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const plugin = await import('../lib/index.js')
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const until = async (check, what) => {
+    for (let i = 0; i < 100; i++) { if (check()) return; await sleep(10) }
+    assert.fail(`timed out waiting for ${what}`)
+  }
+  const root = new Context()
+  const registered = new Map()
+  root.provide('tools', {
+    register(def) { registered.set(def.name, def); return () => registered.delete(def.name) },
+    restrict() { return () => {} },
+    get(name) { return registered.get(name) },
+  })
+  root.provide('systemPrompt', { section() { return () => {} }, getSectionOrder() { return 0 } })
+  const nativeSkill = { name: 'skill' }
+  const makeAgent = (id, withSkill) => {
+    const layer = new Map(withSkill ? [['skill', nativeSkill]] : [])
+    const agent = { id }
+    agent.ctx = {
+      tools: {
+        get: (name, scope) => (scope === agent ? layer.get(name) ?? registered.get(name) : registered.get(name)),
+        register(def) { const before = layer.get(def.name); layer.set(def.name, def); return () => (before === undefined ? layer.delete(def.name) : layer.set(def.name, before)) },
+      },
+      effect(execute) { const dispose = execute(); return () => dispose?.() },
+    }
+    return { agent, skillTool: () => agent.ctx.tools.get('skill', agent) }
+  }
+  const served = makeAgent('agent-1', true)
+  const bare = makeAgent('agent-2', false)
+  root.provide('agents', { list: () => [served.agent, bare.agent], get: () => undefined })
+
+  // DSH 0.3's tool-skill: appends its catalog on every step, shadowed or not, next to a `/name` load.
+  // Registered before the catalog, so only a prepended listener can wrap it.
+  const catalogMessage = { id: 'native-catalog', role: 'user', source: { kind: 'skill-catalog', form: 'catalog' } }
+  const invocation = { id: 'invoked', role: 'user', source: { kind: 'skill-invocation', name: 'tdd', form: 'instructions' } }
+  root.on('agent/pre-step', async (_payload, next) => {
+    const decision = await next()
+    return { ...decision, messages: [...decision.messages, invocation, catalogMessage] }
+  })
+
+  root.plugin(plugin, {
+    mcp: [],
+    cacheDir: mkdtempSync(join(tmpdir(), 'catalog-native-')),
+    discover: { enabled: false },
+    skills: { extraDirs: [], extraProjectDirs: [] },
+  })
+  const tdd = { name: 'tdd', description: 'Test-driven development.', invocation: { modelInvocable: true, userInvocable: true }, source: 'user-agents', provider: 'fs' }
+  root.provide('skills', { snapshot: async () => ({ skills: [tdd], complete: true }), list: async () => [tdd], get: async () => undefined })
+  await until(() => served.skillTool() !== nativeSkill, 'the live agent to be shadowed')
+
+  const step = (agent) => root.waterfall('agent/pre-step', { agent, signal: AbortSignal.timeout(5000) }, async () => ({ kind: 'accept', messages: [] }))
+  assert.deepEqual((await step(served.agent)).messages.map((message) => message.id), ['invoked'], 'a shadowed agent loses only the native catalog')
+  assert.deepEqual((await step(bare.agent)).messages.map((message) => message.id), ['invoked', 'native-catalog'], 'an agent without a shadow keeps it')
+})

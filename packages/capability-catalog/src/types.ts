@@ -158,7 +158,8 @@ export interface SkillViewOptionsLike {
 export interface HarnessContext {
   readonly root: HarnessContext
   effect(execute: () => (() => void) | void, label?: string): () => void
-  on(name: string, listener: (...args: any[]) => any): () => void
+  /** Cordis listener; `prepend` puts it before existing listeners (outermost in a waterfall). */
+  on(name: string, listener: (...args: any[]) => any, options?: boolean | { readonly prepend?: boolean }): () => void
   get(name: string): unknown
   /**
    * Run `callback` in a child scope while every named service is active: again when a

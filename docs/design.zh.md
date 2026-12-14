@@ -43,7 +43,7 @@ interface CapabilityEntry {
 | `capability_describe` | 返回条目的完整说明和参数视图。schema 超过阈值时先给紧凑签名（顶层字段、类型、必填、枚举、约束摘要），用 `path`（JSON Pointer）按需展开子树；skill 返回其完整指令 |
 | `capability_call` | 以 id 和 `arguments` 调用工具；先用原始 schema 校验并返回带路径的错误，再转发 MCP，结果按 MCP 内容块渲染 |
 
-可选：接管 skill 目录时，在每个 agent 作用域里隐藏原生 `skill` 工具并注册同名的 scoped `skill` 工具，原生目录因此不再发送，而“调用 skill 工具加载”的既有习惯和 `/name` 手势照常可用。
+可选：接管 skill 目录时，在每个 agent 作用域里隐藏原生 `skill` 工具并注册同名的 scoped `skill` 工具，并用一个前置（prepend）的 `agent/pre-step` 监听器从这些 agent 的每一步里去掉原生目录消息（`source.kind` 为 `skill-catalog`）。DSH 0.3 之前遮蔽工具就能让原生目录停发，0.3.0-alpha.1 起不再如此。“调用 skill 工具加载”的既有习惯和 `/name` 手势照常可用。
 
 ## MCP 来源
 

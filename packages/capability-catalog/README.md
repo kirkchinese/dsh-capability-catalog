@@ -119,7 +119,7 @@ Lazy capability catalog for DeepSeek Harness: one compact index plus three fixed
 
 - **缓存：** 工具清单写入 `cacheDir/mcp-<name>.json`，键为命令、参数、环境、URL 的哈希。有缓存时启动不连接服务器；启动时的首次发现结束后立即断开。
 - **连接：** 检索与说明只读缓存，只有 `capability_call` 会连接服务器；空闲 `idleDisconnectMs` 后断开；插件卸载或关闭时立即断开。
-- **skill 接管：** 为每个 agent 注册同名的作用域 `skill` 工具，原生目录因此停止发送；`/name` 手势由原生插件继续处理。
+- **skill 接管：** 为每个 agent 注册同名的作用域 `skill` 工具，并在这些 agent 的每一步里去掉原生目录消息（DSH 0.3 起，原生插件不再因工具被遮蔽而停发目录）；`/name` 手势由原生插件继续处理。
 - **安全：** 子进程环境沿用 DSH 的凭据清洗；本插件不提升任何权限。`capability_call` 是普通工具，照常经过 DSH 的审批流程，但审批粒度是这一个工具名；开启原生激活后，激活的工具按各自的 `mcp__<server>__<tool>` 名称审批。
 
 ## 已知限制
